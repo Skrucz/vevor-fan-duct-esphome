@@ -1,0 +1,108 @@
+# “HA control”: the logic is in include/takeover.h, here only the wiring to the controller and HA.
+
+esphome:
+  on_boot:
+    # After persistent memory is read (800), before the first interval step (600).
+    priority: 700
+    then:
+      - lambda: takeover.resume(vevor::unpack(id(takeover_store)), millis());
+      - script.execute: after_takeover_change
+
+globals:
+  # Phase and values from before the takeover (vevor::pack). The logic objects are in include/state.h.
+  - {id: takeover_store, type: uint32_t, restore_value: true, initial_value: "0"}
+
+script:
+  # After every change in the logic: write to flash and update entity states.
+  - id: after_takeover_change
+    then:
+      - lambda: |-
+          const uint32_t t = vevor::pack(takeover.persisted());
+          if (t != id(takeover_store)) {
+            id(takeover_store) = t;
+            // The globals component saves only in its own cycle, and flash even later.
+            // No id(): here id() gives the variable's value, not the component.
+            takeover_store->update();
+            global_preferences->sync();
+          }
+          id(ha_control).publish_state(takeover.phase() == vevor::Phase::TAKEOVER);
+          const std::string reason = vevor::end_reason_text(takeover.reason());
+          if (!id(takeover_end_reason).has_state() || id(takeover_end_reason).state != reason)
+            id(takeover_end_reason).publish_state(reason);
+
+  - id: takeover_step
+    parameters:
+      ha: bool
+    then:
+      - lambda: |-
+          std::optional<vevor::State> reported;
+          if (id(dp_mode) >= 0 && id(dp_target) >= 0)
+            reported = vevor::State{id(dp_mode), id(dp_target)};
+          const auto goal = takeover.step(millis(), ha, reported);
+          // Save the phase first, then send commands to the controller.
+          id(after_takeover_change).execute();
+          if (!goal)
+            return;
+          id(mcu).force_set_integer_datapoint_value(102, goal->speed);
+          mode_change.commanded(goal->mode, millis());
+          id(mcu).force_set_enum_datapoint_value(2, goal->mode);
+
+interval:
+  - interval: 1s
+    then:
+      - if:
+          condition:
+            # Every API client subscribing to states counts as HA. Logs therefore have to be read without
+            # states (esphome.sh sets ESPHOME_LOG_STATES=false; outside it: logs --no-states).
+            api.connected:
+              state_subscription_only: true
+          then:
+            - script.execute: {id: takeover_step, ha: true}
+          else:
+            - script.execute: {id: takeover_step, ha: false}
+
+tuya:
+  on_datapoint_update:
+    - sensor_datapoint: 2
+      datapoint_type: enum
+      then:
+        - lambda: |-
+            // from_panel has to get every report, also during a takeover.
+            if (mode_change.from_panel(x, millis()) && takeover.phase() == vevor::Phase::IDLE)
+              id(panel_mode_change).trigger("changed");
+
+switch:
+  # State is published only by after_takeover_change, so a refused takeover never shows “on”.
+  - platform: template
+    id: ha_control
+    name: "HA control"
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          // During a takeover another start would replace the goal from HA with the current speed.
+          if (takeover.phase() != vevor::Phase::TAKEOVER) {
+            std::optional<vevor::State> target;
+            std::optional<int> current;
+            if (id(dp_mode) >= 0 && id(dp_target) >= 0)
+              target = vevor::State{id(dp_mode), id(dp_target)};
+            if (id(dp_current) >= 0)
+              current = id(dp_current);
+            if (!takeover.start(target, current, millis(), id(alarm_active).state))
+              ESP_LOGW("takeover", "Takeover refused: the controller has not reported its state yet");
+          }
+      - script.execute: after_takeover_change
+    turn_off_action:
+      - lambda: takeover.stop(vevor::EndReason::HA);
+      - script.execute: after_takeover_change
+
+text_sensor:
+  - platform: template
+    id: takeover_end_reason
+    name: "Takeover end reason"
+    update_interval: never
+
+event:
+  - platform: template
+    id: panel_mode_change
+    name: "Panel mode change"
+    event_types: [changed]

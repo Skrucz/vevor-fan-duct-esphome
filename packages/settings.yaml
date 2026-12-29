@@ -1,0 +1,416 @@
+# State and setting entities of the controller. DP map: docs/protocol.md
+
+globals:
+  # -1 = not yet reported by the controller.
+  - {id: dp_mode, type: int, initial_value: "-1"}
+  - {id: dp_target, type: int, initial_value: "-1"}
+  - {id: dp_current, type: int, initial_value: "-1"}
+  # DP 115. Without dp_screen_known it is unknown whether temperature limits carry the 18 °F offset.
+  - {id: dp_screen_c, type: bool, initial_value: "false"}
+  - {id: dp_screen_known, type: bool, initial_value: "false"}
+  # Raw temperature limit reports, to be converted again after DP 115 changes.
+  - {id: dp_limit_106, type: int, initial_value: "-1"}
+  - {id: dp_limit_108, type: int, initial_value: "-1"}
+  - {id: dp_limit_110, type: int, initial_value: "-1"}
+  - {id: dp_limit_112, type: int, initial_value: "-1"}
+
+script:
+  # Converts all temperature limits from the raw reports. write_limit also runs it on a rejected write,
+  # but the only rejection is “unit unknown”, and then nothing is restored.
+  - id: publish_limits
+    then:
+      - lambda: |-
+          if (!id(dp_screen_known))
+            return;
+          if (id(dp_limit_106) >= 0)
+            id(auto_temp_high).publish_state(vevor::limit_to_c(id(dp_limit_106), id(dp_screen_c)));
+          if (id(dp_limit_108) >= 0)
+            id(auto_temp_low).publish_state(vevor::limit_to_c(id(dp_limit_108), id(dp_screen_c)));
+          if (id(dp_limit_110) >= 0)
+            id(alarm_temp_high).publish_state(vevor::limit_to_c(id(dp_limit_110), id(dp_screen_c)));
+          if (id(dp_limit_112) >= 0)
+            id(alarm_temp_low).publish_state(vevor::limit_to_c(id(dp_limit_112), id(dp_screen_c)));
+
+  - id: write_limit
+    parameters:
+      dp: int
+      value: float
+    then:
+      - lambda: |-
+          std::optional<int> f;
+          if (id(dp_screen_known))
+            f = vevor::limit_to_write(static_cast<int>(std::lround(value)), id(dp_screen_c));
+          if (!f) {
+            ESP_LOGW("settings", "Rejected write of temperature limit DP %d", dp);
+            id(publish_limits).execute();
+            return;
+          }
+          id(mcu).set_integer_datapoint_value(dp, *f);
+
+tuya:
+  on_datapoint_update:
+    - sensor_datapoint: 2
+      datapoint_type: enum
+      then:
+        - lambda: |-
+            id(dp_mode) = x;
+            if (x < id(mode_select).size())
+              id(mode_select).publish_state(static_cast<size_t>(x));
+    - sensor_datapoint: 102
+      datapoint_type: int
+      then:
+        - lambda: |-
+            id(dp_target) = x;
+            id(target_speed).publish_state(x);
+    - sensor_datapoint: 103
+      datapoint_type: int
+      then:
+        - lambda: id(dp_current) = x;
+    - sensor_datapoint: 9
+      datapoint_type: int
+      then:
+        - lambda: id(temperature_sensor).publish_state(vevor::temp_to_c10(x) / 10.0f);
+    - sensor_datapoint: 105
+      datapoint_type: enum
+      then:
+        - lambda: id(alarm_active).publish_state(x != 0);
+    - sensor_datapoint: 115
+      datapoint_type: enum
+      then:
+        - lambda: |-
+            id(dp_screen_c) = x == 1;
+            id(dp_screen_known) = true;
+            id(publish_limits).execute();
+    - sensor_datapoint: 106
+      datapoint_type: int
+      then:
+        - lambda: |-
+            id(dp_limit_106) = x;
+            id(publish_limits).execute();
+    - sensor_datapoint: 108
+      datapoint_type: int
+      then:
+        - lambda: |-
+            id(dp_limit_108) = x;
+            id(publish_limits).execute();
+    - sensor_datapoint: 110
+      datapoint_type: int
+      then:
+        - lambda: |-
+            id(dp_limit_110) = x;
+            id(publish_limits).execute();
+    - sensor_datapoint: 112
+      datapoint_type: int
+      then:
+        - lambda: |-
+            id(dp_limit_112) = x;
+            id(publish_limits).execute();
+    - sensor_datapoint: 116
+      datapoint_type: enum
+      then:
+        - lambda: id(limit_enable_116).publish_state(x == 0);
+    - sensor_datapoint: 117
+      datapoint_type: enum
+      then:
+        - lambda: id(limit_enable_117).publish_state(x == 0);
+    - sensor_datapoint: 118
+      datapoint_type: enum
+      then:
+        - lambda: id(limit_enable_118).publish_state(x == 0);
+    - sensor_datapoint: 119
+      datapoint_type: enum
+      then:
+        - lambda: id(limit_enable_119).publish_state(x == 0);
+    - sensor_datapoint: 120
+      datapoint_type: enum
+      then:
+        - lambda: id(limit_enable_120).publish_state(x == 0);
+    - sensor_datapoint: 121
+      datapoint_type: enum
+      then:
+        - lambda: id(limit_enable_121).publish_state(x == 0);
+    - sensor_datapoint: 122
+      datapoint_type: enum
+      then:
+        - lambda: id(limit_enable_122).publish_state(x == 0);
+    - sensor_datapoint: 123
+      datapoint_type: enum
+      then:
+        - lambda: id(limit_enable_123).publish_state(x == 0);
+
+select:
+  # Option order = DP 2 values.
+  - platform: template
+    id: mode_select
+    name: "Mode"
+    options: ["ON", "OFF", "TIMER", "AUTO", "ALARM SETTING"]
+    # Empty lambda: without it the entity shows "ON" after boot, before the controller reports anything.
+    lambda: return {};
+    update_interval: never
+    set_action:
+      - lambda: |-
+          const int t = id(mode_select).index_of(x.c_str()).value();
+          if (takeover.phase() == vevor::Phase::IDLE) {
+            mode_change.commanded(t, millis());
+            id(mcu).set_enum_datapoint_value(2, t);
+          } else {
+            takeover.select_mode(t);
+            id(after_takeover_change).execute();
+          }
+
+number:
+  # Empty lambda in template entities: without it they show min_value after boot, before the controller reports anything.
+  - platform: template
+    id: target_speed
+    name: "Target speed"
+    min_value: 0
+    max_value: 10
+    step: 1
+    lambda: return {};
+    update_interval: never
+    set_action:
+      - lambda: |-
+          if (takeover.phase() == vevor::Phase::TAKEOVER) {
+            takeover.set_speed(std::lround(x));
+          } else {
+            id(mcu).set_integer_datapoint_value(102, std::lround(x));
+          }
+  - platform: template
+    id: auto_temp_high
+    name: "AUTO temperature high limit"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    entity_category: config
+    min_value: -9
+    max_value: 90
+    step: 1
+    lambda: return {};
+    update_interval: never
+    set_action:
+      - script.execute: {id: write_limit, dp: 106, value: !lambda "return x;"}
+  - platform: template
+    id: auto_temp_low
+    name: "AUTO temperature low limit"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    entity_category: config
+    min_value: -9
+    max_value: 90
+    step: 1
+    lambda: return {};
+    update_interval: never
+    set_action:
+      - script.execute: {id: write_limit, dp: 108, value: !lambda "return x;"}
+  - platform: template
+    id: alarm_temp_high
+    name: "ALARM temperature high limit"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    entity_category: config
+    min_value: -9
+    max_value: 90
+    step: 1
+    lambda: return {};
+    update_interval: never
+    set_action:
+      - script.execute: {id: write_limit, dp: 110, value: !lambda "return x;"}
+  - platform: template
+    id: alarm_temp_low
+    name: "ALARM temperature low limit"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    entity_category: config
+    min_value: -9
+    max_value: 90
+    step: 1
+    lambda: return {};
+    update_interval: never
+    set_action:
+      - script.execute: {id: write_limit, dp: 112, value: !lambda "return x;"}
+  - platform: tuya
+    id: auto_humidity_high
+    name: "AUTO humidity high limit"
+    number_datapoint: 107
+    unit_of_measurement: "%"
+    device_class: humidity
+    entity_category: config
+    min_value: 0
+    max_value: 100
+    step: 1
+  - platform: tuya
+    id: auto_humidity_low
+    name: "AUTO humidity low limit"
+    number_datapoint: 109
+    unit_of_measurement: "%"
+    device_class: humidity
+    entity_category: config
+    min_value: 0
+    max_value: 100
+    step: 1
+  - platform: tuya
+    id: alarm_humidity_high
+    name: "ALARM humidity high limit"
+    number_datapoint: 111
+    unit_of_measurement: "%"
+    device_class: humidity
+    entity_category: config
+    min_value: 0
+    max_value: 100
+    step: 1
+  - platform: tuya
+    id: alarm_humidity_low
+    name: "ALARM humidity low limit"
+    number_datapoint: 113
+    unit_of_measurement: "%"
+    device_class: humidity
+    entity_category: config
+    min_value: 0
+    max_value: 100
+    step: 1
+
+switch:
+  # DP 116-123: 0 = active, 1 = disabled. restore_mode DISABLED: an ESP boot writes nothing.
+  - platform: template
+    id: limit_enable_116
+    name: "AUTO temperature high limit enabled"
+    entity_category: config
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: id(mcu).set_enum_datapoint_value(116, 0);
+    turn_off_action:
+      - lambda: id(mcu).set_enum_datapoint_value(116, 1);
+  - platform: template
+    id: limit_enable_117
+    name: "AUTO humidity high limit enabled"
+    entity_category: config
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: id(mcu).set_enum_datapoint_value(117, 0);
+    turn_off_action:
+      - lambda: id(mcu).set_enum_datapoint_value(117, 1);
+  - platform: template
+    id: limit_enable_118
+    name: "AUTO temperature low limit enabled"
+    entity_category: config
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: id(mcu).set_enum_datapoint_value(118, 0);
+    turn_off_action:
+      - lambda: id(mcu).set_enum_datapoint_value(118, 1);
+  - platform: template
+    id: limit_enable_119
+    name: "AUTO humidity low limit enabled"
+    entity_category: config
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: id(mcu).set_enum_datapoint_value(119, 0);
+    turn_off_action:
+      - lambda: id(mcu).set_enum_datapoint_value(119, 1);
+  - platform: template
+    id: limit_enable_120
+    name: "ALARM temperature high limit enabled"
+    entity_category: config
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: id(mcu).set_enum_datapoint_value(120, 0);
+    turn_off_action:
+      - lambda: id(mcu).set_enum_datapoint_value(120, 1);
+  - platform: template
+    id: limit_enable_121
+    name: "ALARM humidity high limit enabled"
+    entity_category: config
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: id(mcu).set_enum_datapoint_value(121, 0);
+    turn_off_action:
+      - lambda: id(mcu).set_enum_datapoint_value(121, 1);
+  - platform: template
+    id: limit_enable_122
+    name: "ALARM temperature low limit enabled"
+    entity_category: config
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: id(mcu).set_enum_datapoint_value(122, 0);
+    turn_off_action:
+      - lambda: id(mcu).set_enum_datapoint_value(122, 1);
+  - platform: template
+    id: limit_enable_123
+    name: "ALARM humidity low limit enabled"
+    entity_category: config
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: id(mcu).set_enum_datapoint_value(123, 0);
+    turn_off_action:
+      - lambda: id(mcu).set_enum_datapoint_value(123, 1);
+
+binary_sensor:
+  # DP 105 is of enum type (0 = none, 8 = low humidity alarm).
+  - platform: template
+    id: alarm_active
+    name: "Alarm active"
+    device_class: problem
+
+sensor:
+  - platform: template
+    id: temperature_sensor
+    name: "Temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+  - platform: tuya
+    name: "Current speed"
+    sensor_datapoint: 103
+    state_class: measurement
+    accuracy_decimals: 0
+  - platform: tuya
+    name: "Humidity"
+    sensor_datapoint: 8
+    unit_of_measurement: "%"
+    device_class: humidity
+    state_class: measurement
+    accuracy_decimals: 0
+  - platform: tuya
+    name: "Time remaining"
+    sensor_datapoint: 104
+    unit_of_measurement: "s"
+    device_class: duration
+    accuracy_decimals: 0
+  # Unknown DPs (types: 1 bool, 101/124/125 int, 114/126 enum).
+  - platform: tuya
+    name: "Unknown DP 1"
+    sensor_datapoint: 1
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    disabled_by_default: true
+  - platform: tuya
+    name: "Unknown DP 101"
+    sensor_datapoint: 101
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    disabled_by_default: true
+  - platform: tuya
+    name: "Unknown DP 114"
+    sensor_datapoint: 114
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    disabled_by_default: true
+  - platform: tuya
+    name: "Unknown DP 124"
+    sensor_datapoint: 124
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    disabled_by_default: true
+  - platform: tuya
+    name: "Unknown DP 125"
+    sensor_datapoint: 125
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    disabled_by_default: true
+  - platform: tuya
+    name: "Unknown DP 126"
+    sensor_datapoint: 126
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    disabled_by_default: true

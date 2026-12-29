@@ -1,0 +1,139 @@
+blueprint:
+  name: VEVOR - CO2 ventilation
+  description: >-
+    Matches the fan speed to the CO2 level every minute. Below the lower threshold
+    minus the hysteresis it turns HA control off, also a takeover started by hand
+    (the controller returns to its own settings). Between the thresholds the speed rises linearly from 2 to 10. The speed changes at most
+    once every 2 minutes.
+    When the sensor is unavailable for more than 10 minutes, the takeover is turned off.
+    To control the fan manually, disable this automation and then turn off
+    "HA control". Turning off only "HA control" is not enough, because the
+    automation starts the takeover again.
+  domain: automation
+  homeassistant:
+    min_version: 2024.10.0
+  input:
+    co2:
+      name: CO2 sensor
+      selector:
+        entity:
+          domain: sensor
+          device_class: carbon_dioxide
+    ha_control:
+      name: “HA control” switch
+      selector:
+        entity:
+          domain: switch
+    target_speed:
+      name: “Target speed” number
+      selector:
+        entity:
+          domain: number
+    low_threshold:
+      name: Low threshold (speed 2)
+      default: 800
+      selector:
+        number:
+          min: 400
+          max: 5000
+          step: 10
+          unit_of_measurement: ppm
+    high_threshold:
+      name: High threshold (speed 10)
+      default: 1400
+      selector:
+        number:
+          min: 400
+          max: 5000
+          step: 10
+          unit_of_measurement: ppm
+    hysteresis:
+      name: Turn-off hysteresis
+      default: 50
+      selector:
+        number:
+          min: 20
+          max: 500
+          step: 10
+          unit_of_measurement: ppm
+
+mode: single
+max_exceeded: silent
+
+triggers:
+  - trigger: time_pattern
+    minutes: "/1"
+
+variables:
+  co2: !input co2
+  ha_control: !input ha_control
+  target_speed: !input target_speed
+  low_threshold: !input low_threshold
+  high_threshold: !input high_threshold
+  hysteresis: !input hysteresis
+  wanted_speed: >-
+    {% set ppm = states(co2) | float(low_threshold) %}
+    {% set goal = 2 + 8 * (ppm - low_threshold) / ([high_threshold - low_threshold, 1] | max) %}
+    {{ [2, [10, goal | round | int(2)] | min] | max }}
+  # With the sensor unavailable the time counts from its last state change.
+  decision: >-
+    {% if states(ha_control) not in ['on', 'off'] %}
+      nothing
+    {% elif not states(co2) | is_number %}
+      {% if is_state(ha_control, 'on') and (states[co2] is none
+            or (now() - states[co2].last_changed).total_seconds() > 600) %}
+        turn_off
+      {% else %}
+        nothing
+      {% endif %}
+    {% elif is_state(ha_control, 'off') %}
+      {{ 'turn_on' if states(co2) | float(0) >= low_threshold else 'nothing' }}
+    {% elif states(co2) | float(0) < low_threshold - hysteresis %}
+      turn_off
+    {% elif states(target_speed) | float(-1) != wanted_speed %}
+      set_speed
+    {% else %}
+      nothing
+    {% endif %}
+
+actions:
+  - choose:
+      - conditions:
+          - condition: template
+            value_template: "{{ decision == 'turn_on' }}"
+        sequence:
+          - action: switch.turn_on
+            target:
+              entity_id: !input ha_control
+          - wait_template: "{{ is_state(ha_control, 'on') }}"
+            timeout:
+              seconds: 10
+            continue_on_timeout: false
+          # The ESP may refuse the takeover and turn the switch off at once
+          - condition: template
+            value_template: "{{ is_state(ha_control, 'on') }}"
+          - action: number.set_value
+            target:
+              entity_id: !input target_speed
+            data:
+              value: "{{ wanted_speed }}"
+          - delay:
+              minutes: 2
+      - conditions:
+          - condition: template
+            value_template: "{{ decision == 'set_speed' }}"
+        sequence:
+          - action: number.set_value
+            target:
+              entity_id: !input target_speed
+            data:
+              value: "{{ wanted_speed }}"
+          - delay:
+              minutes: 2
+      - conditions:
+          - condition: template
+            value_template: "{{ decision == 'turn_off' }}"
+        sequence:
+          - action: switch.turn_off
+            target:
+              entity_id: !input ha_control

@@ -1,0 +1,43 @@
+blueprint:
+  name: VEVOR - panel change notification
+  description: >-
+    Sends a notification when someone changes the mode on the controller panel outside a takeover.
+  domain: automation
+  homeassistant:
+    min_version: 2024.10.0
+  input:
+    panel_event:
+      name: “Panel mode change” event
+      selector:
+        entity:
+          domain: event
+    notify:
+      name: How to notify
+      description: Actions to run, e.g. a notification to a phone.
+      default:
+        - action: persistent_notification.create
+          data:
+            title: VEVOR Fan
+            message: The mode was changed on the controller panel.
+      selector:
+        action:
+
+mode: single
+
+triggers:
+  # not_from: the ESP coming back after a lost connection is not a button press
+  - trigger: state
+    entity_id: !input panel_event
+    not_from:
+      - unavailable
+    not_to:
+      - unavailable
+      - unknown
+
+conditions:
+  - condition: template
+    value_template: >-
+      {{ trigger.from_state is not none
+         and trigger.to_state.attributes.event_type == 'changed' }}
+
+actions: !input notify

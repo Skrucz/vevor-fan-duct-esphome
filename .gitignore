@@ -1,0 +1,4 @@
+# Secrets and ESPHome artifacts
+secrets.yaml
+.esphome/
+__pycache__/
