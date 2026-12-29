@@ -141,3 +141,7 @@ Takeover and restore from ON, AUTO and OFF, panel changes being reverted, loss o
 ## Disclaimer
 
 This is a modification of a mains-powered device and it voids the warranty. Do it at your own risk and only with the mains unplugged.
+
+## License
+
+[MIT](LICENSE)

@@ -141,3 +141,7 @@ Przejęcie i powrót z trybów ON, AUTO i OFF, cofanie zmian z panelu, utrata po
 ## Zastrzeżenie
 
 To przeróbka urządzenia zasilanego z sieci i oznacza utratę gwarancji. Robisz to na własną odpowiedzialność i tylko przy wyjętej wtyczce.
+
+## Licencja
+
+[MIT](LICENSE)
